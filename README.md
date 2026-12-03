@@ -1,28 +1,39 @@
-# fpdrv — Synaptics 06cb:00e7 fingerprint driver for Linux
+# Fingerprint driver for HP ProBook 445 G7 (USB ID 06cb:00d8)
 
-A from-scratch userspace driver for the **Synaptics 06cb:00e7** match-on-chip
-fingerprint sensor, written in C. It ships as a
-[libfprint TOD](https://fprint.freedesktop.org/) module so that `fprintd`,
-PAM, and your display manager can use the sensor for fingerprint login — plus a
-standalone `fpdrv` CLI for pairing, diagnostics, and on-chip template
-management.
+Linux userspace driver for the **Synaptics FS7604** match-on-chip fingerprint
+sensor, USB ID **06cb:00d8**, as shipped in the HP ProBook 445 G7. The same
+PID is also used on the ProBook 430 G7 and 440 G7. It is a
+[libfprint TOD](https://fprint.freedesktop.org/) module, so `fprintd`, the
+GNOME login screen, and the lock screen can use the sensor. A standalone
+`fpdrv` CLI covers pairing and diagnostics.
+
+This is a fork of
+[HansHoogerwerf/synaptics-00e7-fpdrv](https://github.com/HansHoogerwerf/synaptics-00e7-fpdrv).
+The `06cb:00e7` path is unchanged (10 enrollment touches). On `06cb:00d8` the
+firmware stops after 8 touches, and verification accepts any finger enrolled
+for the same Unix account. Hardware notes and the exact diff are in
+[FS7604.md](FS7604.md).
 
 The sensor speaks an encrypted, TLS-like protocol with on-chip matching and
 per-host pairing. This driver implements that protocol directly; it does **not**
 relink any Windows driver and ships no proprietary firmware.
 
-> **Status: experimental.** Developed and verified on an **HP Envy x360
-> 13-ay0001nd** (the HP variant of `06cb:00e7`), Linux Mint 22.2,
-> libfprint 1.94.7+tod1. Enroll, verify, and fingerprint login (LightDM login
-> screen + lock screen, with password fallback) all work there. Other `00e7`
-> SKUs report different capability blobs and may need adjustment. Use at your
-> own risk on hardware you own.
+> **Status: works on one machine.** Verified on an HP ProBook 445 G7, Ubuntu
+> 24.04, libfprint 1.94.7+tod1, fprintd 1.94.3: enroll, `fprintd-verify`, the
+> GNOME login screen, and the lock screen. The upstream `06cb:00e7` driver was
+> verified on an HP Envy x360 13-ay0001nd. Use at your own risk on hardware you
+> own.
+
+Do not regenerate `/var/lib/fpdrv/pairdata` after it has been installed. That
+file is this computer's pairing identity. A new key will not open fingers
+already stored on the sensor.
 
 ## How it works
 
 `fprintd` (a system D-Bus service) loads libfprint, which loads this driver
-(`libfpdrv_00e7_tod.so`) for `06cb:00e7`. The driver and the `fpdrv` CLI share
-one protocol implementation (`src/`):
+(`libfpdrv_00e7_tod.so`) for `06cb:00d8` and `06cb:00e7`. The filename still
+says `00e7` because both PIDs share one module. The driver and the `fpdrv`
+CLI share one protocol implementation (`src/`):
 
 - **Pairing identity** — an EC keypair + PSK generated once per host
   ("pairdata"). The driver replays a signed pairing request and runs the full
@@ -33,7 +44,7 @@ one protocol implementation (`src/`):
 
 ## Requirements
 
-- An `06cb:00e7` sensor (`lsusb | grep 06cb:00e7`).
+- An `06cb:00d8` or `06cb:00e7` sensor (`lsusb | grep -E '06cb:00(d8|e7)'`).
 - libfprint with TOD support (`libfprint-2-tod`), `fprintd`, and `pam_fprintd`
   — standard on most modern desktop distros.
 - Build tools and dev headers:
@@ -54,8 +65,10 @@ make -C tod       # builds the libfprint TOD driver (libfpdrv_00e7_tod.so)
 ## Install
 
 ```sh
-sudo make install         # installs fpdrv to /usr/local/bin + the udev rule
-sudo make -C tod install  # installs the driver into libfprint's TOD dir
+sudo systemctl stop fprintd   # the .so is mapped while fprintd is running
+sudo make install              # installs fpdrv to /usr/local/bin + the udev rule
+sudo make -C tod install       # installs the driver into libfprint's TOD dir
+sudo systemctl start fprintd
 ```
 
 The udev rule (`60-synaptics-fp.rules`) grants the `plugdev` group read/write
@@ -65,13 +78,13 @@ it to take effect. `fprintd` itself runs as root and does not need the rule.
 
 ### Avoid driver conflicts
 
-Only one driver may claim `06cb:00e7`. If another libfprint TOD module (for
-example a `libtudor_tod.so`) is present in the TOD directory, it will contend
-for the device — move it aside:
+Only one driver may claim `06cb:00d8` or `06cb:00e7`. If another libfprint TOD
+module (for example a `libtudor_tod.so`) is present in the TOD directory, it
+will contend for the device — move it aside:
 
 ```sh
 ls /usr/lib/x86_64-linux-gnu/libfprint-2/tod-1/
-# move any other *_tod.so that matches 06cb:00e7 out of this directory
+# move any other *_tod.so that matches 06cb:00d8 or 06cb:00e7 out of this directory
 ```
 
 ## Set up pairing
@@ -109,7 +122,7 @@ password still available as a fallback. To turn it back off:
 
 ## Troubleshooting
 
-- **`Device 06cb:00e7 has not been opened` on release, or device seems wedged**
+- **`Device 06cb:00d8 has not been opened` on release, or device seems wedged**
   — restart the service: `sudo systemctl restart fprintd`.
 - **Verify fails right after resume from suspend** — the encrypted session does
   not survive an S3 cycle; any in-flight verify is aborted on suspend. Just
@@ -153,6 +166,7 @@ src/        Shared protocol implementation + the fpdrv CLI (main.c)
 tod/        The libfprint TOD driver (.so) — shares src/, adds the gusb transport
 scripts/    setup-pairing.sh
 protocol-notes.md     Notes on the 06cb:00e7 wire protocol
+FS7604.md             What changed for USB ID 06cb:00d8 (ProBook 445 G7)
 USB-CAPTURE-GUIDE.md  How to capture the sensor's USB traffic for RE
 synaTudor-00e7.patch  Fallback: patches against the synaTudor relinking project
 ```
@@ -169,6 +183,9 @@ identity locally.
 GPL-3.0. See [LICENSE](LICENSE).
 
 ## Credits
+
+Fork of [HansHoogerwerf/synaptics-00e7-fpdrv](https://github.com/HansHoogerwerf/synaptics-00e7-fpdrv).
+The `06cb:00d8` support was brought up on an HP ProBook 445 G7.
 
 Built on protocol knowledge from the libfprint project, the
 [python-validity](https://github.com/uunicorn/python-validity) reference

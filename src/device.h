@@ -39,6 +39,7 @@ struct fp_device {
 	uint8_t                ep_bulk_in;       /* 0x81 on 06cb:00e7 */
 	uint8_t                ep_bulk_out;      /* 0x01 on 06cb:00e7 */
 	uint8_t                ep_intr_in;       /* 0x83 on 06cb:00e7, 0 if not present */
+	uint16_t               usb_pid;          /* 0x00d8 enrolls in 8 touches, 0x00e7 in 10 */
 	uint16_t               max_pkt_bulk_in;
 	uint16_t               max_pkt_bulk_out;
 };

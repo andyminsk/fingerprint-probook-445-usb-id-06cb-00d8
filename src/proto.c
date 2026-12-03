@@ -241,10 +241,16 @@ static unsigned capture_one_frame(struct fp_session *s, uint16_t *cursor)
 	unsigned code;
 	uint8_t resp[256];
 
-	/* wait-for-finger: arm 0x06, EP2 paces the wait, then read 0x01 evt */
+	/* wait-for-finger: arm 0x06, then poll. A single 5s interrupt read
+	 * made every touch look ignored until the timeout expired. */
 	ev_config(s, 0x06, 0x00, NULL);
-	{ uint8_t evb[8]; int got = 0; fp_intr_recv(s->dev, evb, sizeof(evb), &got, 5000); }
-	code = ev_read_wait(s, cursor, 6000);
+	code = 0;
+	for (int w = 0; w < 40 && code == 0; w++) {
+		uint8_t evb[8];
+		int got = 0;
+		(void)fp_intr_recv(s->dev, evb, sizeof(evb), &got, 100);
+		code = ev_read_wait(s, cursor, 150);
+	}
 	ev_config(s, 0x00, 0x00, NULL);
 	if (code == 0) return 0;          /* no finger */
 
@@ -268,7 +274,6 @@ static unsigned capture_one_frame(struct fp_session *s, uint16_t *cursor)
 
 int fp_proto_identify(struct fp_session *s, uint8_t out_guid[16], uint8_t *out_finger)
 {
-	uint8_t resp[256];
 	prime_image_metrics(s);
 
 	unsigned ev_seq = 0;
@@ -276,20 +281,62 @@ int fp_proto_identify(struct fp_session *s, uint8_t out_guid[16], uint8_t *out_f
 	uint16_t cursor = (uint16_t)ev_seq;
 
 	unsigned code = capture_one_frame(s, &cursor);
-	if (code == 0) { DBG("proto: identify — no finger\n"); return -1; }
+	fprintf(stderr, "proto: identify capture code=0x%02x\n", code);
+	if (code == 0) return -1;
 
+	/* 13 bytes: subcommand 1 and 11 zeros. A 21-byte form filled with 0xff
+	 * (the user-list "everyone" selector) makes this firmware drop off the
+	 * bus. Do not send it. */
 	uint8_t id_cmd[13] = { 0x99, 0x01, 0,0,0, 0,0,0,0, 0,0,0,0 };
+	uint8_t id_resp[1024];
 	int idn = 0;
-	int status = app_cmd(s, id_cmd, sizeof(id_cmd), resp, sizeof(resp), &idn);
-	DBG("proto: misIdentifyMatch status=0x%04x len=%d\n", status, idn);
+	int status = -1;
+	for (int poll = 0; poll < 6; poll++) {
+		status = app_cmd(s, id_cmd, sizeof(id_cmd), id_resp, sizeof(id_resp), &idn);
+		if (status != 0x050b) break;
+		usleep(120 * 1000);
+	}
+	fprintf(stderr, "proto: identify status=0x%04x len=%d resp=", status, idn);
+	for (int i = 0; i < idn && i < 48; i++) fprintf(stderr, "%02x", id_resp[i]);
+	fprintf(stderr, "\n");
+
+	if (status < 0) return -1;               /* transport failed; retry the touch */
 	if (status == 0x0509) return 0;          /* no match */
 	if (!fp_status_is_ok(status)) return -2; /* fatal protocol error */
 	if (idn < 18) return -2;
 	/* The match record reports the matched *user* object GUID at offset 2
-	 * (it equals the user_guid that 0x9f/02 lists), NOT the finger GUID. */
-	if (out_guid) memcpy(out_guid, resp + 2, 16);
-	if (out_finger) *out_finger = (idn >= 19) ? resp[18] : 1;
+	 * (it equals the user_guid that 0x9f/02 lists), NOT the finger GUID.
+	 * 00d8 sometimes returns the finger GUID there instead; the caller
+	 * accepts either. */
+	if (out_guid) memcpy(out_guid, id_resp + 2, 16);
+	if (out_finger) *out_finger = (idn >= 19) ? id_resp[18] : 1;
 	return 1;
+}
+
+int fp_proto_template_uid(struct fp_session *s, const uint8_t finger_guid[16],
+                          uint32_t *uid)
+{
+	uint8_t od[21] = { 0xa1, 0x03, 0x00, 0x00, 0x00 };
+	uint8_t resp[1024];
+	int n = 0;
+	memcpy(od + 5, finger_guid, 16);
+	int st = app_cmd(s, od, sizeof(od), resp, sizeof(resp), &n);
+	if (!fp_status_is_ok(st)) return -1;
+	/* WINBIO_IDENTITY: type=SID (3), size=0x1c, then the 28-byte SID.
+	 * The last sub-authority is the Linux uid. */
+	for (int i = 0; i + 36 <= n; i++) {
+		if (resp[i] == 0x03 && resp[i + 1] == 0 && resp[i + 2] == 0 && resp[i + 3] == 0 &&
+		    resp[i + 4] == 0x1c && resp[i + 5] == 0 && resp[i + 6] == 0 && resp[i + 7] == 0 &&
+		    resp[i + 8] == 0x01 && resp[i + 9] == 0x05) {
+			const uint8_t *sid = resp + i + 8;
+			if (uid) {
+				*uid = (uint32_t)sid[24] | ((uint32_t)sid[25] << 8) |
+				       ((uint32_t)sid[26] << 16) | ((uint32_t)sid[27] << 24);
+			}
+			return 0;
+		}
+	}
+	return -1;
 }
 
 /* ---- enroll ---- */
@@ -396,12 +443,17 @@ int fp_proto_enroll(struct fp_session *s, uint8_t finger_subtype,
 	ev_config(s, 0x00, 0x00, &ev_seq);
 	uint16_t cursor = (uint16_t)ev_seq;
 
-	unsigned progress = 0;        /* 10-bit good-sample bitmask, target 0x3ff */
+	/* 06cb:00d8 (this ProBook's FS7604, firmware 10.1) fills an 8-bit mask
+	 * (0x0ff) and never sets the 9th/10th bits the 00e7 path waits for.
+	 * Holding out for 0x3ff made enrollment always fail after real touches. */
+	int need = (s->dev && s->dev->usb_pid == 0x00d8) ? 8 : 10;
+	unsigned target = (need == 8) ? 0x00ffu : 0x03ffu;
+	unsigned progress = 0;
 	uint8_t guid[16] = {0}; int have_guid = 0;
 	int no_finger_retries = 0;
 	int last_samples = -1;
 
-	for (int img = 0; img < 24 && progress != 0x3ff; img++) {
+	for (int img = 0; img < 24 && progress != target; img++) {
 		unsigned code = capture_one_frame(s, &cursor);
 		if (code == 0) {
 			if (++no_finger_retries >= 20) { DBG("proto: enroll gave up (no finger)\n"); break; }
@@ -421,17 +473,21 @@ int fp_proto_enroll(struct fp_session *s, uint8_t finger_subtype,
 			if (alen >= 18) { memcpy(guid, resp + 2, 16); have_guid = 1; }
 			if (alen >= 24) progress = resp[22] | (resp[23] << 8);
 			int samples = __builtin_popcount(progress);
-			DBG("proto: enroll sample %d/10 (bitmask 0x%03x)\n", samples, progress);
-			if (samples != last_samples) {
+			fprintf(stderr, "proto: enroll touch code=0x%02x add=0x%04x bitmask=0x%03x (%d/%d)\n",
+			        code, astat, progress, samples, need);
+			if (samples > last_samples) {
 				last_samples = samples;
 				if (cb && cb(samples, user)) { DBG("proto: enroll aborted by cb\n");
 					app_cmd(s, fin_cmd, sizeof(fin_cmd), resp, sizeof(resp), &n);
 					return -2; }
 			}
+		} else {
+			fprintf(stderr, "proto: enroll touch code=0x%02x add=0x%04x (rejected)\n",
+			        code, astat);
 		}
 	}
 
-	if (progress != 0x3ff || !have_guid) {
+	if (progress != target || !have_guid) {
 		fprintf(stderr, "proto: enroll incomplete (bitmask 0x%03x)\n", progress);
 		app_cmd(s, fin_cmd, sizeof(fin_cmd), resp, sizeof(resp), &n);
 		return -2;
@@ -583,11 +639,16 @@ int fp_proto_list(struct fp_session *s, fp_proto_list_cb cb, void *user)
 			/* A single unreadable record (e.g. orphan from a failed commit)
 			 * must not fail the whole listing; fall back to subtype 1. */
 			uint8_t subtype = 1;
-			if (!fp_status_is_ok(ost) || on < 36)
+			if (!fp_status_is_ok(ost) || on < 31) {
 				DBG("proto: finger-object for user %u finger %u unreadable (status=0x%04x len=%d)\n",
 				    u, f, ost, on);
-			else
+			} else if (oresp[30] >= 1 && oresp[30] <= 10) {
+				/* Finger-object payload stores the WinBio subtype at byte 30
+				 * (commit byte 35 is a different framing of the same field). */
+				subtype = oresp[30];
+			} else if (on >= 36) {
 				subtype = oresp[35];
+			}
 			count++;
 			if (cb && cb(uguids[u], fg, subtype, user)) return count;
 		}

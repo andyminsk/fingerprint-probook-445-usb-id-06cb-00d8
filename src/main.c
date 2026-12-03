@@ -1557,10 +1557,12 @@ static int cmd_tls_test_live(struct fp_device *dev)
 static int proto_list_print_cb(const uint8_t uguid[16], const uint8_t fguid[16],
                                uint8_t subtype, void *user)
 {
-	(void)fguid; (void)user;
-	printf("  template guid=");
+	(void)user;
+	printf("  user=");
 	for (int i = 0; i < 16; i++) printf("%02x", uguid[i]);
-	printf(" finger=%u\n", subtype);
+	printf(" finger_guid=");
+	for (int i = 0; i < 16; i++) printf("%02x", fguid[i]);
+	printf(" subtype=%u\n", subtype);
 	return 0;
 }
 

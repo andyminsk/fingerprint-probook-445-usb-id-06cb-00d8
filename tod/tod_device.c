@@ -37,6 +37,8 @@ struct _FpiDevice00e7 {
 	int            have_match;
 	uint8_t        match_fingers[16][16];
 	int            match_finger_count;
+	uint32_t       match_uid;       /* Linux uid of the matched template */
+	gboolean       match_uid_valid;
 };
 
 G_DEFINE_FINAL_TYPE(FpiDevice00e7, fpi_device_00e7, FP_TYPE_DEVICE)
@@ -48,6 +50,8 @@ GType fpi_tod_shared_driver_get_type(void)
 
 static const FpIdEntry id_table[] = {
 	{ .vid = 0x06cb, .pid = 0x00e7 },
+	/* HP ProBook 445/440/430 G7, FS7604. Same Prometheus wire protocol. */
+	{ .vid = 0x06cb, .pid = 0x00d8 },
 	{ .vid = 0, .pid = 0 },
 };
 
@@ -99,18 +103,30 @@ static gboolean print_guid(FpPrint *p, uint8_t out[16])
 
 /* ---- enroll progress (worker thread -> main thread) ---- */
 
-struct progress_msg { FpDevice *dev; int stages; };
+struct progress_msg {
+	FpDevice *dev;
+	int       stages;
+	GMutex   *mu;
+	GCond    *cv;
+	gboolean  done;
+};
 
 static gboolean progress_idle(gpointer data)
 {
 	struct progress_msg *m = data;
 	fpi_device_enroll_progress(m->dev, m->stages, NULL, NULL);
+	g_mutex_lock(m->mu);
+	m->done = TRUE;
+	g_cond_signal(m->cv);
+	g_mutex_unlock(m->mu);
 	return G_SOURCE_REMOVE;
 }
 
 struct enroll_ctx {
 	FpiDevice00e7 *self;
 	GCancellable  *cancel;
+	GMutex         mu;
+	GCond          cv;
 	uint8_t        finger_subtype;
 	uint8_t        sid[28];
 	int            sid_len;
@@ -120,10 +136,21 @@ struct enroll_ctx {
 static int enroll_progress_cb(int samples, void *user)
 {
 	struct enroll_ctx *e = user;
+	if (samples <= 0) return 0;
 	struct progress_msg *m = g_new0(struct progress_msg, 1);
 	m->dev = FP_DEVICE(e->self);
 	m->stages = samples;
-	g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT, progress_idle, m, g_free);
+	m->mu = &e->mu;
+	m->cv = &e->cv;
+	/* Block until the main loop has delivered this stage. Otherwise
+	 * enroll-complete races ahead of the last progress and GNOME stops
+	 * the bar short of full. */
+	g_mutex_lock(&e->mu);
+	g_main_context_invoke_full(NULL, G_PRIORITY_HIGH, progress_idle, m, NULL);
+	while (!m->done)
+		g_cond_wait(&e->cv, &e->mu);
+	g_mutex_unlock(&e->mu);
+	g_free(m);
 	return (e->cancel && g_cancellable_is_cancelled(e->cancel)) ? 1 : 0;
 }
 
@@ -133,7 +160,10 @@ static void dev_probe(FpDevice *device)
 {
 	GUsbDevice *usb = fpi_device_get_usb_device(device);
 	const gchar *serial = usb ? g_usb_device_get_platform_id(usb) : NULL;
-	fpi_device_probe_complete(device, serial, "Synaptics 06cb:00e7", NULL);
+	/* FS7604 firmware fills 8 samples. The class default of 10 is the 00e7. */
+	if (usb && g_usb_device_get_pid(usb) == 0x00d8)
+		fpi_device_set_nr_enroll_stages(device, 8);
+	fpi_device_probe_complete(device, serial, "Synaptics FS7604", NULL);
 }
 
 /* ---- open ---- */
@@ -205,6 +235,7 @@ static void dev_open(FpDevice *device)
 	self->dev.ep_bulk_out = EP_BULK_OUT;
 	self->dev.ep_bulk_in  = EP_BULK_IN;
 	self->dev.ep_intr_in  = EP_INTR_IN;
+	self->dev.usb_pid     = g_usb_device_get_pid(usb);
 
 	GTask *task = g_task_new(device, fpi_device_get_cancellable(device), open_done, NULL);
 	g_task_set_task_data(task, self, NULL);
@@ -283,6 +314,8 @@ static void enroll_done(GObject *src, GAsyncResult *res, gpointer u)
 		g_object_set(print, "fpi-data", v, NULL);
 	}
 	fpi_device_enroll_complete(FP_DEVICE(src), print ? g_object_ref(print) : NULL, err);
+	g_cond_clear(&e->cv);
+	g_mutex_clear(&e->mu);
 	g_free(e);
 }
 
@@ -295,6 +328,8 @@ static void dev_enroll(FpDevice *device)
 	struct enroll_ctx *e = g_new0(struct enroll_ctx, 1);
 	e->self = self;
 	e->cancel = fpi_device_get_cancellable(device);
+	g_mutex_init(&e->mu);
+	g_cond_init(&e->cv);
 	e->finger_subtype = print ? (uint8_t)fp_print_get_finger(print) : 0;
 
 	/* Bind the enrolling Linux user's SID so distinct users land in
@@ -345,15 +380,40 @@ static void match_thread(GTask *task, gpointer src, gpointer data, GCancellable 
 	 * so the user gets a generous press window. Stop on a real outcome
 	 * (match / no-match / fatal) or when fprintd cancels the operation. */
 	int rc = -1;
-	for (int attempt = 0; attempt < 5; attempt++) {
+	int misses = 0;
+	for (int attempt = 0; attempt < 8; attempt++) {
 		if (g_cancellable_is_cancelled(cancel)) break;
 		rc = fp_proto_identify(&self->sess, self->match_user_guid, &self->match_finger);
-		if (rc != -1) break;
+		if (rc == 1 || rc < -1) break;
+		/* 0x0509 is a real comparison that missed. One more placement
+		 * often hits; don't end the check on the first miss. */
+		if (rc == 0 && ++misses >= 3) break;
 	}
 	/* The sensor reported the matched user; resolve that user's finger
 	 * GUIDs so the caller can test a requested print for membership. */
-	if (rc == 1)
+	self->match_uid_valid = FALSE;
+	if (rc == 1) {
+		/* Identify may return either the user GUID or the finger GUID.
+		 * Keep the raw value, then add every finger stored under it. */
+		if (self->match_finger_count < 16)
+			memcpy(self->match_fingers[self->match_finger_count++],
+			       self->match_user_guid, 16);
 		fp_proto_list(&self->sess, match_finger_collect_cb, self);
+		for (int i = 0; i < self->match_finger_count; i++) {
+			uint32_t uid = 0;
+			if (fp_proto_template_uid(&self->sess, self->match_fingers[i], &uid) == 0) {
+				self->match_uid = uid;
+				self->match_uid_valid = TRUE;
+				break;
+			}
+		}
+		fprintf(stderr, "proto: identify candidates=%d uid=%s%u\n",
+		        self->match_finger_count,
+		        self->match_uid_valid ? "" : "?",
+		        self->match_uid_valid ? self->match_uid : 0);
+	} else {
+		fprintf(stderr, "proto: identify result=%d\n", rc);
+	}
 	worker_ctx_pop(wctx);
 	if (rc == -2)
 		g_task_return_error(task, fpi_device_error_new_msg(FP_DEVICE_ERROR_PROTO,
@@ -369,6 +429,18 @@ static gboolean print_in_match_set(FpiDevice00e7 *self, FpPrint *p)
 	for (int i = 0; i < self->match_finger_count; i++)
 		if (memcmp(g, self->match_fingers[i], 16) == 0) return TRUE;
 	return FALSE;
+}
+
+/* The on-chip match names a template. Verification is per named slot, but
+ * the sensor searches every enrolled finger. A hit on another finger of
+ * the same account is still this user. */
+static gboolean print_same_owner(FpiDevice00e7 *self, FpPrint *p)
+{
+	if (!self->match_uid_valid || !p) return FALSE;
+	const gchar *uname = fp_print_get_username(p);
+	if (!uname) return FALSE;
+	struct passwd *pw = getpwnam(uname);
+	return pw && (uint32_t)pw->pw_uid == self->match_uid;
 }
 
 static void identify_done(GObject *src, GAsyncResult *res, gpointer u)
@@ -445,8 +517,12 @@ static void verify_done(GObject *src, GAsyncResult *res, gpointer u)
 	fpi_device_get_verify_data(device, &enrolled);
 
 	FpiMatchResult result = FPI_MATCH_FAIL;
-	if (rc == 1 && enrolled && print_in_match_set(self, enrolled))
+	if (rc == 1 && enrolled &&
+	    (print_in_match_set(self, enrolled) || print_same_owner(self, enrolled)))
 		result = FPI_MATCH_SUCCESS;
+	fprintf(stderr, "proto: verify finger=%d %s\n",
+	        enrolled ? (int)fp_print_get_finger(enrolled) : -1,
+	        result == FPI_MATCH_SUCCESS ? "match" : "no-match");
 
 	fpi_device_verify_report(device, result, NULL, NULL);
 	fpi_device_verify_complete(device, NULL);
@@ -644,7 +720,7 @@ static void fpi_device_00e7_class_init(FpiDevice00e7Class *klass)
 	FpDeviceClass *dev_class = FP_DEVICE_CLASS(klass);
 
 	dev_class->id = "fpdrv_00e7";
-	dev_class->full_name = "Synaptics 06cb:00e7 (fpdrv match-on-chip)";
+	dev_class->full_name = "Synaptics FS7604 (fpdrv match-on-chip)";
 	dev_class->type = FP_DEVICE_TYPE_USB;
 	dev_class->id_table = id_table;
 	dev_class->nr_enroll_stages = 10;

@@ -68,6 +68,10 @@ int fp_proto_enroll(struct fp_session *s, uint8_t finger_subtype,
 int fp_proto_identify(struct fp_session *s, uint8_t out_guid[16],
                       uint8_t *out_finger);
 
+/* Linux uid stored in a finger object's WINBIO SID, or -1 if it has none. */
+int fp_proto_template_uid(struct fp_session *s, const uint8_t finger_guid[16],
+                          uint32_t *uid);
+
 /* Enumerate stored templates. The callback is invoked once per finger
  * object with its owning user GUID, the finger object GUID, and the WinBio
  * finger subtype (read from the finger object data). Return non-zero from

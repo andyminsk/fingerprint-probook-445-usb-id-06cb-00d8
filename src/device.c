@@ -85,6 +85,7 @@ int fpdrv_usb_open(struct fp_device *dev, uint16_t vid, uint16_t pid)
 	}
 
 	dev->ops = &fp_transport_libusb;
+	dev->usb_pid = pid;
 	return 0;
 }
 
