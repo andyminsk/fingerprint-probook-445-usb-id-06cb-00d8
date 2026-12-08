@@ -8,9 +8,11 @@
 #include "transport.h"
 
 #include <libusb-1.0/libusb.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Verbose tracing to stderr (captured in fprintd's journal). Gate behind
@@ -234,40 +236,55 @@ static void prime_image_metrics(struct fp_session *s)
 	fp_tls_app_send_recv(&s->st, &s->xport, cmd, sizeof(cmd), resp, sizeof(resp));
 }
 
+static int64_t mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* Drive the per-image arm/FRAME_ACQ/finalize sequence and return the
- * frame event code (0x18 == captured). Mirrors the v7 plaintext trace. */
-static unsigned capture_one_frame(struct fp_session *s, uint16_t *cursor)
+ * frame event code (0x18 == captured). Mirrors the v7 plaintext trace.
+ * wait_ms is how long the finger-down arm stays up. The sensor emits that
+ * event once, on the falling edge of a new touch, so dropping the arm
+ * between short polls loses a finger that is already down. */
+static unsigned capture_one_frame(struct fp_session *s, uint16_t *cursor, int wait_ms)
 {
 	unsigned code;
 	uint8_t resp[256];
 
-	/* wait-for-finger: arm 0x06, then poll. A single 5s interrupt read
-	 * made every touch look ignored until the timeout expired. */
-	ev_config(s, 0x06, 0x00, NULL);
-	code = 0;
-	for (int w = 0; w < 40 && code == 0; w++) {
-		uint8_t evb[8];
-		int got = 0;
-		(void)fp_intr_recv(s->dev, evb, sizeof(evb), &got, 100);
-		code = ev_read_wait(s, cursor, 150);
+	/* Stay armed until wait_ms. A stale event used to start a frame read,
+	 * that read timed out in 3s, and the check ended as "no finger"
+	 * even though most of the window was still left. */
+	int64_t deadline = mono_ms() + (wait_ms > 0 ? wait_ms : 4000);
+	while (mono_ms() < deadline) {
+		ev_config(s, 0x06, 0x00, NULL);
+		code = 0;
+		while (code == 0 && mono_ms() < deadline) {
+			uint8_t evb[8];
+			int got = 0;
+			(void)fp_intr_recv(s->dev, evb, sizeof(evb), &got, 100);
+			code = ev_read_wait(s, cursor, 150);
+		}
+		ev_config(s, 0x00, 0x00, NULL);
+		if (code == 0) return 0;
+
+		/* arm frame-class (0x04), wait for 0x02 */
+		ev_config(s, 0x04, 0x00, NULL);
+		ev_read_wait(s, cursor, 3000);
+		ev_config(s, 0x00, 0x00, NULL);
+
+		/* arm frame-ready, FRAME_ACQ, wait for frame-captured (0x18) */
+		ev_config(s, 0x00, 0x01, NULL);
+		fp_tls_app_send_recv(&s->st, &s->xport, FRAME_ACQ, sizeof(FRAME_ACQ), resp, sizeof(resp));
+		code = ev_read_wait(s, cursor, 3000);
+		ev_config(s, 0x00, 0x00, NULL);
+
+		/* frame finalize (0x81) */
+		{ uint8_t flush = 0x81; fp_tls_app_send_recv(&s->st, &s->xport, &flush, 1, resp, sizeof(resp)); }
+		if (code == 0x18) return code;
 	}
-	ev_config(s, 0x00, 0x00, NULL);
-	if (code == 0) return 0;          /* no finger */
-
-	/* arm frame-class (0x04), wait for 0x02 */
-	ev_config(s, 0x04, 0x00, NULL);
-	ev_read_wait(s, cursor, 3000);
-	ev_config(s, 0x00, 0x00, NULL);
-
-	/* arm frame-ready, FRAME_ACQ, wait for frame-captured (0x18) */
-	ev_config(s, 0x00, 0x01, NULL);
-	fp_tls_app_send_recv(&s->st, &s->xport, FRAME_ACQ, sizeof(FRAME_ACQ), resp, sizeof(resp));
-	code = ev_read_wait(s, cursor, 3000);
-	ev_config(s, 0x00, 0x00, NULL);
-
-	/* frame finalize (0x81) */
-	{ uint8_t flush = 0x81; fp_tls_app_send_recv(&s->st, &s->xport, &flush, 1, resp, sizeof(resp)); }
-	return code;
+	return 0;
 }
 
 /* ---- identify ---- */
@@ -280,8 +297,12 @@ int fp_proto_identify(struct fp_session *s, uint8_t out_guid[16], uint8_t *out_f
 	ev_config(s, 0x00, 0x00, &ev_seq);
 	uint16_t cursor = (uint16_t)ev_seq;
 
-	unsigned code = capture_one_frame(s, &cursor);
-	fprintf(stderr, "proto: identify capture code=0x%02x\n", code);
+	/* One armed window. PAM allows 30s; 15s covers placing the finger
+	 * after the prompt appears without holding the sensor for half a minute. */
+	int64_t t0 = mono_ms();
+	unsigned code = capture_one_frame(s, &cursor, 15000);
+	fprintf(stderr, "proto: identify capture code=0x%02x after %dms\n",
+	        code, (int)(mono_ms() - t0));
 	if (code == 0) return -1;
 
 	/* 13 bytes: subcommand 1 and 11 zeros. A 21-byte form filled with 0xff
@@ -454,7 +475,7 @@ int fp_proto_enroll(struct fp_session *s, uint8_t finger_subtype,
 	int last_samples = -1;
 
 	for (int img = 0; img < 24 && progress != target; img++) {
-		unsigned code = capture_one_frame(s, &cursor);
+		unsigned code = capture_one_frame(s, &cursor, 4000);
 		if (code == 0) {
 			if (++no_finger_retries >= 20) { DBG("proto: enroll gave up (no finger)\n"); break; }
 			img--;

@@ -376,15 +376,15 @@ static void match_thread(GTask *task, gpointer src, gpointer data, GCancellable 
 	self->have_match = 0;
 	self->match_finger_count = 0;
 	GMainContext *wctx = worker_ctx_push();
-	/* fp_proto_identify waits ~6s per call for a finger; loop a few times
-	 * so the user gets a generous press window. Stop on a real outcome
-	 * (match / no-match / fatal) or when fprintd cancels the operation. */
+	/* fp_proto_identify keeps the finger-down arm up for ~15s. A no-finger
+	 * result already used that window; repeating it would stack another
+	 * 15s and the lock screen would already have given up. */
 	int rc = -1;
 	int misses = 0;
 	for (int attempt = 0; attempt < 8; attempt++) {
 		if (g_cancellable_is_cancelled(cancel)) break;
 		rc = fp_proto_identify(&self->sess, self->match_user_guid, &self->match_finger);
-		if (rc == 1 || rc < -1) break;
+		if (rc == 1 || rc < 0) break;
 		/* 0x0509 is a real comparison that missed. One more placement
 		 * often hits; don't end the check on the first miss. */
 		if (rc == 0 && ++misses >= 3) break;
