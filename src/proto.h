@@ -40,6 +40,10 @@ int fp_proto_open(struct fp_session *s, struct fp_device *dev);
 /* Tear down the TLS state. Does not touch the underlying USB device. */
 void fp_proto_close(struct fp_session *s);
 
+/* Ask a blocking capture or identify to return. Safe from a signal handler.
+ * The flag stays set until the process exits; the TOD driver never sets it. */
+void fp_proto_request_cancel(void);
+
 /* Enroll progress callback. Invoked after each accepted sample with the
  * running good-sample count (0..10). Return non-zero to abort the enroll
  * early (e.g. on cancellation). */

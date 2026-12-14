@@ -8,12 +8,22 @@
 #include "transport.h"
 
 #include <libusb-1.0/libusb.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Set from a signal handler so a long finger-wait returns. The driver
+ * never sets this; only the CLI watch loop does. */
+static volatile sig_atomic_t proto_cancel;
+
+void fp_proto_request_cancel(void)
+{
+	proto_cancel = 1;
+}
 
 /* Verbose tracing to stderr (captured in fprintd's journal). Gate behind
  * FPDRV_PROTO_DEBUG=1 so normal operation stays quiet. */
@@ -207,6 +217,7 @@ static unsigned ev_read_wait(struct fp_session *s, uint16_t *cursor, int ms)
 	uint8_t resp[256];
 	int iters = ms / 50; if (iters < 1) iters = 1;
 	for (int w = 0; w < iters; w++) {
+		if (proto_cancel) return 0;
 		uint8_t er[9] = { 0x87, 0, 0, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00 };
 		er[1] = (uint8_t)(*cursor & 0xff);
 		er[2] = (uint8_t)(*cursor >> 8);
@@ -258,9 +269,11 @@ static unsigned capture_one_frame(struct fp_session *s, uint16_t *cursor, int wa
 	 * even though most of the window was still left. */
 	int64_t deadline = mono_ms() + (wait_ms > 0 ? wait_ms : 4000);
 	while (mono_ms() < deadline) {
+		if (proto_cancel) return 0;
 		ev_config(s, 0x06, 0x00, NULL);
 		code = 0;
 		while (code == 0 && mono_ms() < deadline) {
+			if (proto_cancel) return 0;
 			uint8_t evb[8];
 			int got = 0;
 			(void)fp_intr_recv(s->dev, evb, sizeof(evb), &got, 100);
@@ -313,6 +326,7 @@ int fp_proto_identify(struct fp_session *s, uint8_t out_guid[16], uint8_t *out_f
 	int idn = 0;
 	int status = -1;
 	for (int poll = 0; poll < 6; poll++) {
+		if (proto_cancel) return -1;
 		status = app_cmd(s, id_cmd, sizeof(id_cmd), id_resp, sizeof(id_resp), &idn);
 		if (status != 0x050b) break;
 		usleep(120 * 1000);

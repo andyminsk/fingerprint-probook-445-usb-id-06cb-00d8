@@ -474,6 +474,19 @@ static void identify_done(GObject *src, GAsyncResult *res, gpointer u)
 				break;
 			}
 		}
+		/* The chip names the account, not always one finger GUID. The
+		 * gallery only contains this user's prints, so a uid hit is a match. */
+		if (!match) {
+			for (guint i = 0; gallery && i < gallery->len; i++) {
+				FpPrint *cand = g_ptr_array_index(gallery, i);
+				if (print_same_owner(self, cand)) {
+					match = cand;
+					fprintf(stderr, "proto: identify report by uid finger=%d\n",
+					        (int)fp_print_get_finger(cand));
+					break;
+				}
+			}
+		}
 	}
 
 	/* `match` (when set) is a gallery print owned by the caller and stays

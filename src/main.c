@@ -10,6 +10,7 @@
 #include "tls.h"
 #include "transport.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1623,6 +1624,159 @@ static int cmd_proto(struct fp_device *dev, const char *sub, const char *arg)
 	return rc;
 }
 
+/* Live loop: one secure session, a touch at a time, until Ctrl+C.
+ * The identify reply's 16 bytes are compared with the enrolled user GUID
+ * and with each finger GUID, so the line says whether the chip named a
+ * finger or only let an account through. */
+
+struct watch_finger {
+	uint8_t user[16];
+	uint8_t finger[16];
+	uint8_t subtype;
+};
+
+struct watch_db {
+	struct watch_finger f[32];
+	int n;
+};
+
+static volatile sig_atomic_t watch_stop;
+
+static void on_watch_int(int sig)
+{
+	(void)sig;
+	watch_stop = 1;
+	fp_proto_request_cancel();
+}
+
+static const char *finger_name(uint8_t subtype)
+{
+	switch (subtype) {
+	case 1: return "левый большой";
+	case 2: return "левый указательный";
+	case 3: return "левый средний";
+	case 4: return "левый безымянный";
+	case 5: return "левый мизинец";
+	case 6: return "правый большой";
+	case 7: return "правый указательный";
+	case 8: return "правый средний";
+	case 9: return "правый безымянный";
+	case 10: return "правый мизинец";
+	default: return "без имени";
+	}
+}
+
+static void print_guid(const uint8_t g[16])
+{
+	for (int i = 0; i < 16; i++) printf("%02x", g[i]);
+}
+
+static int watch_list_cb(const uint8_t uguid[16], const uint8_t fguid[16],
+                         uint8_t subtype, void *user)
+{
+	struct watch_db *db = user;
+	if (db->n >= 32) return 1;
+	memcpy(db->f[db->n].user, uguid, 16);
+	memcpy(db->f[db->n].finger, fguid, 16);
+	db->f[db->n].subtype = subtype;
+	db->n++;
+	return 0;
+}
+
+static void watch_report(const struct watch_db *db, const uint8_t guid[16],
+                         uint8_t reply_byte)
+{
+	int finger_hit = -1;
+	int user_hits = 0;
+	for (int i = 0; i < db->n; i++) {
+		if (memcmp(db->f[i].finger, guid, 16) == 0) finger_hit = i;
+		if (memcmp(db->f[i].user, guid, 16) == 0) user_hits++;
+	}
+
+	printf("ДА  guid=");
+	print_guid(guid);
+	printf("\n");
+	if (finger_hit >= 0) {
+		printf("    чип указал конкретный палец: %s\n",
+		       finger_name(db->f[finger_hit].subtype));
+	} else if (user_hits > 0) {
+		printf("    чип узнал учётную запись, не конкретный палец. Записаны:");
+		for (int i = 0; i < db->n; i++) {
+			if (memcmp(db->f[i].user, guid, 16) == 0)
+				printf(" %s", finger_name(db->f[i].subtype));
+		}
+		printf("\n");
+	} else {
+		printf("    чип сказал да, но этот GUID нет среди записанных\n");
+	}
+	if (reply_byte >= 1 && reply_byte <= 10)
+		printf("    байт ответа = %u (%s) — сверяйте с названием выше\n",
+		       reply_byte, finger_name(reply_byte));
+	else
+		printf("    байт ответа = 0x%02x, это не номер пальца\n", reply_byte);
+}
+
+static int cmd_proto_watch(struct fp_device *dev)
+{
+	struct fp_session s;
+	if (fp_proto_open(&s, dev) != 0) return 1;
+
+	struct watch_db db;
+	memset(&db, 0, sizeof(db));
+	int n = fp_proto_list(&s, watch_list_cb, &db);
+	if (n < 0) {
+		fprintf(stderr, "proto-watch: не удалось прочитать записи\n");
+		fp_proto_close(&s);
+		return 1;
+	}
+
+	printf("Записано %d:\n", db.n);
+	for (int i = 0; i < db.n; i++) {
+		printf("  %s\n    user=", finger_name(db.f[i].subtype));
+		print_guid(db.f[i].user);
+		printf("\n    finger=");
+		print_guid(db.f[i].finger);
+		printf("\n");
+	}
+	printf("Сессия открыта один раз. Касания идут без пересброса датчика.\n");
+	printf("Строки proto: — сырой ответ чипа. ДА/НЕТ — итог.\n");
+	printf("Ctrl+C — выход. Прикладывайте палец.\n");
+	fflush(stdout);
+
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_watch_int;
+	sigaction(SIGINT, &sa, NULL);
+
+	int tries = 0, yes = 0, no = 0;
+	while (!watch_stop) {
+		printf("жду палец...\n");
+		fflush(stdout);
+		uint8_t guid[16];
+		uint8_t reply_byte = 0;
+		int r = fp_proto_identify(&s, guid, &reply_byte);
+		if (watch_stop) break;
+		if (r == 1) {
+			tries++; yes++;
+			watch_report(&db, guid, reply_byte);
+		} else if (r == 0) {
+			tries++; no++;
+			printf("НЕТ\n");
+		} else if (r == -1) {
+			printf("нет касания\n");
+		} else {
+			tries++;
+			printf("ошибка обмена (r=%d)\n", r);
+		}
+		fflush(stdout);
+	}
+
+	printf("\nвыход: касаний %d, да %d, нет %d\n", tries, yes, no);
+	fflush(stdout);
+	fp_proto_close(&s);
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -1648,6 +1802,7 @@ static void usage(const char *prog)
 		"  identify     capture one finger frame and match on-chip against enrolled templates\n"
 		"  proto-open   bring up a secure session via proto.c (shared with the TOD driver) and exit\n"
 		"  proto-id     proto.c identify: capture one frame, match on-chip\n"
+		"  proto-watch  keep matching until Ctrl+C; print ДА/НЕТ and whether the chip named a finger\n"
 		"  proto-enroll [finger]  proto.c enroll (default finger subtype 1)\n"
 		"  proto-list   proto.c list enrolled templates\n"
 		"  proto-clear  proto.c delete all enrolled templates\n"
@@ -1860,6 +2015,8 @@ int main(int argc, char **argv)
 		}
 	} else if (strcmp(cmd, "tls-replay") == 0) {
 		rc = fp_tls_replay_try6(&dev);
+	} else if (strcmp(cmd, "proto-watch") == 0) {
+		rc = cmd_proto_watch(&dev);
 	} else if (strncmp(cmd, "proto-", 6) == 0) {
 		/* proto.c front-ends (shared with the libfprint-2-tod driver). */
 		const char *arg = (argi + 1 < argc) ? argv[argi + 1] : NULL;

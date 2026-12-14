@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -s
+"""Auth helper for gdm-fingerprint.
+
+pam_fprintd returns as soon as Claim hits AlreadyInUse. GNOME starts more
+than one fingerprint check per lock screen, so the loser fails the stack
+before anyone has scanned. This waits for the sensor, then verifies.
+
+Exit 0 only after VerifyStatus verify-match with done=true. A busy device,
+a timeout, or a no-match exits 1. Password login is a separate PAM stack.
+"""
+
+import os
+import pwd
+import signal
+import syslog
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+BUS_NAME = "net.reactivated.Fprint"
+MANAGER_PATH = "/net/reactivated/Fprint/Manager"
+MANAGER_IFACE = "net.reactivated.Fprint.Manager"
+DEVICE_IFACE = "net.reactivated.Fprint.Device"
+ALREADY = "net.reactivated.Fprint.Error.AlreadyInUse"
+
+# The other check may hold the sensor for one window. Then this one scans.
+CLAIM_WAIT_S = 25
+VERIFY_WAIT_S = 30
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_INFO, msg)
+
+
+def remote_error(exc):
+    if Gio.DBusError.is_remote_error(exc):
+        return Gio.DBusError.get_remote_error(exc)
+    return ""
+
+
+def main():
+    syslog.openlog("fpdrv-gdm", syslog.LOG_PID, syslog.LOG_AUTH)
+    user = os.environ.get("PAM_USER", "")
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        log("deny unknown user")
+        return 1
+    if not user or pw.pw_uid == 0:
+        log("deny user")
+        return 1
+
+    stop = {"flag": False}
+
+    def on_signal(signum, _frame):
+        stop["flag"] = True
+        log("signal %d" % signum)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    manager = Gio.DBusProxy.new_sync(
+        bus, Gio.DBusProxyFlags.NONE, None,
+        BUS_NAME, MANAGER_PATH, MANAGER_IFACE, None)
+    try:
+        device_path = manager.call_sync(
+            "GetDefaultDevice", None, Gio.DBusCallFlags.NONE, 10000, None
+        ).unpack()[0]
+    except GLib.Error as exc:
+        log("no device: %s" % exc.message)
+        return 1
+
+    device = Gio.DBusProxy.new_sync(
+        bus, Gio.DBusProxyFlags.NONE, None,
+        BUS_NAME, device_path, DEVICE_IFACE, None)
+
+    claimed = False
+    told_busy = False
+    claim_deadline = time.monotonic() + CLAIM_WAIT_S
+    while not stop["flag"]:
+        try:
+            device.call_sync(
+                "Claim", GLib.Variant("(s)", (user,)),
+                Gio.DBusCallFlags.NONE, 20000, None)
+            claimed = True
+            log("claimed")
+            break
+        except GLib.Error as exc:
+            name = remote_error(exc)
+            if name == ALREADY or "AlreadyInUse" in (exc.message or ""):
+                if time.monotonic() >= claim_deadline:
+                    log("sensor stayed busy")
+                    return 1
+                if not told_busy:
+                    log("sensor busy, waiting")
+                    told_busy = True
+                time.sleep(0.25)
+                continue
+            log("claim failed: %s" % exc.message)
+            return 1
+    if not claimed:
+        log("stopped before claim")
+        return 1
+
+    matched = {"value": None}
+    loop = GLib.MainLoop()
+
+    def on_dbus(_proxy, _sender, signal_name, params):
+        if signal_name != "VerifyStatus":
+            return
+        result, done = params.unpack()
+        log("status %s done=%s" % (result, done))
+        if done:
+            matched["value"] = result == "verify-match"
+            loop.quit()
+
+    def on_verify_timeout():
+        log("verify budget elapsed")
+        loop.quit()
+        return False
+
+    def on_unix_signal():
+        stop["flag"] = True
+        log("signal during verify")
+        loop.quit()
+        return False
+
+    device.connect("g-signal", on_dbus)
+    GLib.timeout_add_seconds(VERIFY_WAIT_S, on_verify_timeout)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_unix_signal)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_unix_signal)
+
+    try:
+        device.call_sync(
+            "VerifyStart", GLib.Variant("(s)", ("any",)),
+            Gio.DBusCallFlags.NONE, 20000, None)
+        log("verify started")
+    except GLib.Error as exc:
+        log("verify start failed: %s" % exc.message)
+        release(device, claimed)
+        return 1
+
+    if matched["value"] is None and not stop["flag"]:
+        loop.run()
+
+    try:
+        device.call_sync("VerifyStop", None, Gio.DBusCallFlags.NONE, 10000, None)
+    except GLib.Error as exc:
+        log("verify stop: %s" % exc.message)
+    release(device, claimed)
+
+    if matched["value"] is True:
+        log("match")
+        return 0
+    log("no match")
+    return 1
+
+
+def release(device, claimed):
+    if not claimed:
+        return
+    try:
+        device.call_sync("Release", None, Gio.DBusCallFlags.NONE, 10000, None)
+        log("released")
+    except GLib.Error as exc:
+        log("release: %s" % exc.message)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        syslog.syslog(syslog.LOG_ERR, "error: %s" % exc)
+        sys.exit(1)
